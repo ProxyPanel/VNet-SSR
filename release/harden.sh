@@ -30,6 +30,7 @@
 #   --confirm     开新会话确认能登录后跑它，取消 10 分钟自动还原（死人开关）。
 #   --rollback    删本脚本写的配置、还原 ufw 与 sshd 到改前、清 ddns 配置/任务/缓存；不卸载已装的包。
 #   --status      只读一条读数：服务/版本/fd/拥塞控制/今日流量/封禁数/磁盘/待重启/ufw/ssh 认证方式。
+#   --ddns-now    按已装定时任务的配置立刻跑一次 ddns（不裸跑，免在 cwd 生成空配置）。
 #   --self-update 拉最新 harden.sh 覆盖本地安装；下载失败/语法不过不覆盖。
 #   --gh-proxy URL 等同 GH_PROXY；--version 打印脚本版本。
 #   -h, --help    本帮助。
@@ -43,7 +44,7 @@
 RAW_BASE='https://raw.githubusercontent.com/ProxyPanel/VNet-SSR/master'
 # GitHub 镜像/加速前缀（环境变量 GH_PROXY 或 GITHUB_PROXY，CLI --gh-proxy），空则直连
 GH_PROXY="${GH_PROXY:-${GITHUB_PROXY:-}}"
-HARDEN_VERSION='2026-11-25.1'
+HARDEN_VERSION='2026-12-09.1'
 
 STATE_DIR='/etc/vnet-harden'
 STATE_FILE="$STATE_DIR/state.env"
@@ -406,7 +407,12 @@ eol_warn() {
   fi
 }
 
+# 出口网卡按真实路由取：ip route show default 取第一条，多出口/策略路由会选错。
+# ip route get 是本地查表、不发包；失败再退回默认路由。
 default_iface() {
+  local iface
+  iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [[ -n "$iface" ]] && { printf '%s\n' "$iface"; return 0; }
   ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
 }
 
@@ -521,7 +527,7 @@ sec_patch() {
     return 0
   fi
   mkdir -p /etc/needrestart/conf.d
-  # 只自动装 security 源；有内核更新才重启，固定低峰窗口，三台靠 REBOOT_TIME 错开
+  # 只自动装 security 源；apt 置位 reboot-required 才重启（不限内核包），固定低峰窗口，三台靠 REBOOT_TIME 错开
   cat >"$UU_DROPIN" <<EOF
 // 由 release/harden.sh 生成，--rollback 删除
 APT::Periodic::Update-Package-Lists "1";
@@ -538,7 +544,7 @@ EOF
   # needrestart 自动重启受库更新影响的服务，不弹交互菜单
   echo '$nrconf{restart} = '"'"'a'"'"';' >"$NEEDRESTART_DROPIN"
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
-  colorEcho ${GREEN} "自动安全补丁就绪：有内核更新才在 ${reboot_time} 重启（有人登录时不重启）。"
+  colorEcho ${GREEN} "自动安全补丁就绪：apt 标记需要重启时，在 ${reboot_time} 重启（有人登录时不重启，等下次每日检查）。"
   if [[ "$DISTRO_ID" == 'debian' && -n "$DISTRO_VER" ]] && ((${DISTRO_VER%%.*} < 12)); then
     colorEcho ${YELLOW} "但本机是 EOL 发行版，security 源已不再供新补丁——这条现在是空转，先升系统。"
   fi
@@ -1029,6 +1035,22 @@ sec_ddns() {
   colorEcho ${BLUE} "任务读数：${task_state:-取不到}"
 }
 
+# 手动跑一次 ddns：systemd 单元的 ExecStart 已带 --config，裸跑 ddns 会在 cwd
+# （root 登录即 /root）找不到配置时生成一份空模板 config.json，别走那条路。
+do_ddns_now() {
+  if [[ ! -f /etc/systemd/system/ddns.service ]]; then
+    colorEcho ${YELLOW} "没找到 ddns.service：先用 DDNS_* 参数跑一次加固装任务。"
+    return 1
+  fi
+  if ! systemctl start ddns.service; then
+    colorEcho ${RED} "ddns.service 起不来，看日志：journalctl -u ddns.service -n 50 --no-pager"
+    return 1
+  fi
+  colorEcho ${GREEN} "已触发一次 ddns 更新；最近日志："
+  journalctl -u ddns.service -n 20 --no-pager 2>/dev/null
+  return 0
+}
+
 do_status() {
   detect_distro
   printf '%s\n' "$(cv "$BLUE" '== 节点加固读数 ==')"
@@ -1079,9 +1101,21 @@ do_status() {
   srow 时区 "${tz:-取不到}  NTP=$ncol"
 
   if command -v vnstat >/dev/null 2>&1; then
-    local vn
-    vn=$(vnstat --oneline 2>/dev/null | awk -F';' 'NF>=6{printf "今日 rx %s / tx %s（%s）", $4, $5, $2}')
-    srow 流量 "${vn:-$(vnstat --oneline 2>/dev/null)}"
+    # vnstat --oneline 不带 -i 会挑库里流量最大的口：网卡改名后可能挑到已停采的旧口，
+    # 把停更前的快照当「今日」。这里按当前出口显式取数；新口还没建账时保留兜底。
+    local vn iface raw r2
+    raw=$(vnstat --oneline 2>/dev/null)
+    iface=$(default_iface)
+    if [[ -n "$iface" ]]; then
+      r2=$(vnstat -i "$iface" --oneline 2>/dev/null)
+      [[ -n "$r2" ]] && raw="$r2"
+    fi
+    vn=$(printf '%s' "$raw" | awk -F';' 'NF>=6{printf "今日 rx %s / tx %s（%s）", $4, $5, $2}')
+    if printf '%s' "$raw" | grep -q '\[disabled\]'; then
+      srow 流量 "$(cv "$YELLOW" "${vn:-${raw:-取不到}}（接口停采，查 journalctl -u vnstat）")"
+    else
+      srow 流量 "${vn:-${raw:-取不到}}"
+    fi
   fi
 
   if command -v fail2ban-client >/dev/null 2>&1; then
@@ -1221,7 +1255,19 @@ PY
   srow 磁盘 "$dcol"
 
   if [[ -f /var/run/reboot-required ]]; then
-    srow 重启 "$(cv "$YELLOW" '有（/var/run/reboot-required）')"
+    # 这是 apt 的包级标志（不限内核）；unattended-upgrades 只在每日检查且无人登录时
+    # 才 shutdown -r <REBOOT_TIME>。有人登录时它只记日志，标志会一直留到重启。
+    local rpkgs rusers rdet
+    rpkgs=$(tr '\n' ' ' </var/run/reboot-required.pkgs 2>/dev/null)
+    rusers=$(users 2>/dev/null | tr '\n' ' ')
+    rdet='有（/var/run/reboot-required）'
+    [[ -n "$rpkgs" ]] && rdet+="  来源：${rpkgs% }"
+    if [[ -n "$rusers" ]]; then
+      rdet+="  当前登录：${rusers% }（有人登录不排程）"
+    else
+      rdet+="  无人登录时下一次每日检查排程到 ${REBOOT_TIME:-$REBOOT_TIME_DEFAULT}"
+    fi
+    srow 重启 "$(cv "$YELLOW" "$rdet")"
   else
     srow 重启 "$(cv "$GREEN" 无)"
   fi
@@ -1296,6 +1342,7 @@ Help() {
   --auto-confirm  同 AUTO_CONFIRM=1。
   --rollback   删本脚本写的配置、还原 ufw/sshd、清 ddns 配置/任务/缓存；不卸载包。
   --status     只读一条读数。
+  --ddns-now   按已装定时任务的配置立刻跑一次 ddns（不裸跑 ddns，免在 cwd 生成空配置）。
   --self-update  拉最新 harden.sh 覆盖本地安装（stdin 形态装到 /usr/local/bin/vnet-harden）；
                下载失败/语法不过不覆盖。只升脚本自身，升 vnet 二进制走 upgrade.sh。
   --gh-proxy URL  等同 GH_PROXY；写给 bash，不是 curl。
@@ -1317,6 +1364,7 @@ main() {
     --auto-confirm) AUTO_CONFIRM=1 ;;
     --rollback) mode='rollback' ;;
     --status) mode='status' ;;
+    --ddns-now) mode='ddnsnow' ;;
     --version) mode='version' ;;
     --self-update) mode='selfupdate' ;;
     --gh-proxy) GH_PROXY="${2}"; shift ;;
@@ -1363,6 +1411,10 @@ main() {
   if [[ "$mode" == 'rollback' ]]; then
     do_rollback
     return 0
+  fi
+  if [[ "$mode" == 'ddnsnow' ]]; then
+    do_ddns_now
+    return $?
   fi
 
   precheck_dpkg
