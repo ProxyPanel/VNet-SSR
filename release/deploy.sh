@@ -31,6 +31,10 @@ UNKNOWN=''
 # 环境变量与命令行等价：curl|bash 的调用方只能传环境变量
 [[ "$WITH_DNS_CACHE" == "1" ]] && DNSCACHE='1'
 [[ "$WITH_TUNE" == "1" ]] && TUNE='1'
+# tune.sh 的默认值：profile 自动选档、role=proxy（VNet 是代理程序）。
+# 需要覆盖时在同一条变量串里给 TUNE_PROFILE / TUNE_ROLE，runTune 会显式传给 tune.sh。
+TUNE_PROFILE="${TUNE_PROFILE:-auto}"
+TUNE_ROLE="${TUNE_ROLE:-proxy}"
 
 CUR_VER=""
 NEW_VER=""
@@ -410,6 +414,8 @@ Help() {
 
   WITH_TUNE=1        装完跑 release/tune.sh 调系统参数（写 sysctl 等四处，不动 sshd 与防火墙，
                      不重启 vnet；改完想立即生效就自己 systemctl restart vnet）
+                     TUNE_PROFILE 默认 auto（container/small/standard/large 可强制）
+                     TUNE_ROLE    默认 proxy（VNet 是代理程序；web/forward 才需要改）
   GH_PROXY=https://ghfast.top/   GitHub 镜像前缀（或 GITHUB_PROXY），直连 GitHub 慢的地区用；
                      首跳下载 deploy.sh 本身也要在 curl 的 URL 前加同样前缀
   WITH_DNS_CACHE=1   装 dnsmasq 做本机解析缓存（只监听 127.0.0.1；验证不过会还原 resolv.conf）
@@ -597,12 +603,15 @@ probeDnsPath() {
 # tune.sh 不在发布包里，装的时候从 master 现取：改它立刻对新装生效，不用等发版打 tag
 runTune() {
   local tune='/tmp/vnet-tune.sh'
+  # VNet 是代理程序：TUNE 开关默认 role=proxy；profile 默认 auto，按内存/核数/虚拟化选档。
+  local tune_profile="${TUNE_PROFILE:-auto}"
+  local tune_role="${TUNE_ROLE:-proxy}"
 
   if ! curl ${PROXY} -fsSL "${RAW_BASE}/release/tune.sh" --connect-timeout 10 -o "$tune"; then
     colorEcho ${RED} "调优脚本没取到（${RAW_BASE}/release/tune.sh）：节点已经装好，只是没做系统调优。"
     return 0
   fi
-  if bash "$tune"; then
+  if bash "$tune" --profile "$tune_profile" --role "$tune_role"; then
     colorEcho ${GREEN} "调优这一步跑完了（改了什么、或为什么没做，都打印在上面）；要退回原样：bash $tune --rollback"
   else
     colorEcho ${RED} "调优脚本执行失败（上面是它的输出）：节点已经装好，系统配置没改完。"

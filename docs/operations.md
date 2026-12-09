@@ -141,6 +141,33 @@ journalctl -u vnet | grep "copy ended"
 
 看趋势即可；只有 `conn_reset` 或 `other` 抬头才需要去查网络或对端。
 
+## 系统调优（tune.sh）
+
+`release/tune.sh` 只写自己生成的四类文件（`/etc/sysctl.d/99-vnet-tune.conf`、`/etc/modules-load.d/vnet-*.conf`、`/etc/modprobe.d/vnet-conntrack.conf`、`/etc/systemd/system/vnet.service.d/99-tune.conf`），不碰 sshd/防火墙，不自动重启 vnet（`-r` 显式要求时才重启，会断当前连接）。
+
+默认值：`--profile auto` 按内存/核数/虚拟化选档；`--role proxy`（VNet 是代理程序，不默认开 `ip_forward`）。`deploy.sh` 的 `WITH_TUNE=1` 也按这两个默认值调用，可用 `TUNE_PROFILE` / `TUNE_ROLE` 覆盖。
+
+| profile | 触发 | 缓冲上限 | somaxconn | conntrack_max | fd |
+| --- | --- | --- | --- | --- | --- |
+| `container` | OpenVZ/LXC/Docker 等共享内核 | 16MB | 32768 | 跳过 | 524288 |
+| `small` | RAM < 2GB | 16MB | 32768 | 131072 | 524288 |
+| `standard` | RAM 2–8GB | 32MB | 65535 | 262144 | 1048576 |
+| `large` | RAM ≥ 8GB | 64MB | 131072 | 524288 | 2097152 |
+
+- `--role web` 开 `tcp_autocorking=1`；`--role forward` 才写 `ip_forward=1` 并把 conntrack 翻倍；`proxy` 两者都不动。
+- conntrack 会先 `modprobe nf_conntrack`，写 `modules-load.d` 与 `modprobe.d` 的 `hashsize=max/4`，并尽量写运行中的 `/sys/module/nf_conntrack/parameters/hashsize`；容器档整段跳过。
+- `default_qdisc` 只对新 qdisc 生效：脚本会看当前出口网卡，若不是 `fq/fq_codel/cake` 才 `tc qdisc replace ... root fq`；不想动 qdisc 就先看 `--dry-run`。
+- 写入前把本次涉及的 sysctl 旧值与网卡原 qdisc 记到 `/var/lib/vnet-tune/`，`--rollback` 先删自己的文件、`sysctl --system`，再逐项恢复旧值；恢复不了就提示重启兜底。`--swap` 创建的 swap 不自动删，回滚输出会给手工步骤。
+- 只读体检：`bash tune.sh --status`（cc、sysctl qdisc vs 实际 qdisc、conntrack 使用率、fd、`tcp_timestamps=0` 警告、上次 apply 未生效项）。只看计划：`--dry-run`。
+- 开发机纯函数测试：`bash release/tune_test.sh`（档位选择/配置矩阵/参数解析）；Linux 段（sysctl/tc/modprobe）仍需一次性 VPS 验收。
+
+判据与坑：
+
+- **`--status` 的 qdisc 要看实际值**：`net.core.default_qdisc=fq` 不代表当前网卡已经换成 fq；`--status` 同时打印 sysctl 与实际 `tc qdisc show`，不一致会黄字提示。
+- **conntrack 的 sysctl 键只在模块加载后才存在**：只写 `modprobe.d` 不写 `modules-load.d`，重启后 `nf_conntrack_max` 可能被静默忽略；脚本已补这两处。
+- **容器不要照抄 KVM 档**：OpenVZ/LXC 共享内核，`tcp_congestion_control`/`default_qdisc`/conntrack 由宿主机决定；`auto` 会落到 `container`，显式 `--profile small` 才会按小机档写。
+- **`tcp_timestamps=0` 会让 `tcp_tw_reuse` 失效**：脚本只在 `--status` 提示，不替你改别人关掉的键。
+
 ## 系统加固与自动运维
 
 `release/harden.sh` 是独立的一步（与 deploy/tune/upgrade 同族），把前置配置与安全加固一次做完。deploy.sh 的边界不动：装机不隐含改整机，加固单独跑。幂等重跑、只写自己生成的配置、`--rollback` 退回、改前改后打印读数。
